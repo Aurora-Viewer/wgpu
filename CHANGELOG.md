@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### New Features
+
+#### Metal
+
+- Support `TIMESTAMP_QUERY_INSIDE_ENCODERS` on GPUs that only sample counters at stage boundaries (Apple GPUs). When a timestamp query set exists, every render and compute pass records its end, and a timestamp written between passes resolves to the end of the pass encoded before it (or, before any pass, the start of the next one). As before on these GPUs, timestamps are only readable once their command buffer has completed.
+
 ## v30.0.2 (2026-11-12)
 
 ### Bug Fixes

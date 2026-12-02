@@ -1208,7 +1208,7 @@ impl super::CapabilitiesQuery {
         features.set(
             F::TIMESTAMP_QUERY_INSIDE_ENCODERS,
             self.timestamp_query_support
-                .contains(TimestampQuerySupport::ON_BLIT_ENCODER),
+                .contains(TimestampQuerySupport::STAGE_BOUNDARIES),
         );
         features.set(
             F::TIMESTAMP_QUERY_INSIDE_PASSES,

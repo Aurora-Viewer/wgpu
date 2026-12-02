@@ -256,7 +256,10 @@ static WRITTEN_TIMESTAMP_RESOLVES_TO_NONZERO: GpuTestConfiguration = GpuTestConf
     .parameters(
         TestParameters::default()
             .test_features_limits()
-            .features(Features::TIMESTAMP_QUERY),
+            .features(Features::TIMESTAMP_QUERY)
+            // Apple GPUs write counter samples once the command buffer completes:
+            // a resolve in the same command buffer reads zeros.
+            .expect_fail(FailureCase::backend_adapter(wgpu::Backends::METAL, "Apple")),
     )
     .run_async(|ctx| async move {
         let shader = ctx.device.create_shader_module(ShaderModuleDescriptor {
@@ -359,7 +362,10 @@ static ENCODER_WRITTEN_TIMESTAMP_RESOLVES_TO_NONZERO: GpuTestConfiguration =
         .parameters(
             TestParameters::default()
                 .test_features_limits()
-                .features(Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+                .features(Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+                // Apple GPUs write counter samples once the command buffer
+                // completes: a resolve in the same command buffer reads zeros.
+                .expect_fail(FailureCase::backend_adapter(wgpu::Backends::METAL, "Apple")),
         )
         .run_async(|ctx| async move {
             const COUNT: u32 = 2;
