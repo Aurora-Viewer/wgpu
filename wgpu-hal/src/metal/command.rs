@@ -43,6 +43,8 @@ impl Default for super::CommandState {
             vertex_buffer_size_map: Default::default(),
             immediates: Vec::new(),
             pending_timer_queries: Vec::new(),
+            last_pass_end: None,
+            pending_pass_start_queries: Vec::new(),
         }
     }
 }
@@ -232,8 +234,42 @@ impl super::CommandEncoder {
                 });
             }
 
+            // Blits are not passes: wgpu-core records the ones that prepare a
+            // pass after it. They only close the queries no pass came before,
+            // with their end (a blit's start is not always sampled).
+            let pending = core::mem::take(&mut self.state.pending_pass_start_queries);
+            let pass_end = self
+                .shared
+                .pass_ends
+                .get()
+                .filter(|_| !pending.is_empty())
+                .map(|pass_ends| pass_ends.next_index());
+            if let Some(end) = pass_end {
+                for (set, index) in pending {
+                    set.pass_end_queries.lock().insert(index, end);
+                }
+            }
+            let cmd_buf = self.raw_cmd_buf.as_ref().unwrap();
             autoreleasepool(|_| {
-                self.state.blit = Some(cmd_buf.blitCommandEncoder().unwrap());
+                self.state.blit = Some(match (self.shared.pass_ends.get(), pass_end) {
+                    (Some(pass_ends), Some(index)) => {
+                        let descriptor = MTLBlitPassDescriptor::new();
+                        let sba_descriptor = unsafe {
+                            descriptor
+                                .sampleBufferAttachments()
+                                .objectAtIndexedSubscript(0)
+                        };
+                        sba_descriptor.setSampleBuffer(Some(&pass_ends.samples));
+                        unsafe {
+                            sba_descriptor.setStartOfEncoderSampleIndex(MTLCounterDontSample)
+                        };
+                        unsafe { sba_descriptor.setEndOfEncoderSampleIndex(index as _) };
+                        cmd_buf
+                            .blitCommandEncoderWithDescriptor(&descriptor)
+                            .unwrap()
+                    }
+                    _ => cmd_buf.blitCommandEncoder().unwrap(),
+                });
             });
 
             #[allow(clippy::panicking_unwrap, reason = "false positive (fixed by 1.93.1)")]
@@ -259,6 +295,24 @@ impl super::CommandEncoder {
         if let Some(encoder) = self.state.blit.take() {
             encoder.endEncoding();
         }
+    }
+
+    /// The [`super::PassEnds`] samples the pass being begun writes: at its
+    /// start, for the queries written before it in this command buffer, and
+    /// at its end.
+    fn next_pass_samples(&mut self, sample_start: bool) -> Option<(Option<u32>, u32)> {
+        let pass_ends = self.shared.pass_ends.get()?;
+        let start =
+            (sample_start || !self.state.pending_pass_start_queries.is_empty()).then(|| {
+                let start = pass_ends.next_index();
+                for (set, index) in self.state.pending_pass_start_queries.drain(..) {
+                    set.pass_end_queries.lock().insert(index, start);
+                }
+                start
+            });
+        let end = pass_ends.next_index();
+        self.state.last_pass_end = Some(end);
+        Some((start, end))
     }
 
     fn enter_acceleration_structure_builder(
@@ -526,6 +580,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
         self.raw_cmd_buf = Some(raw);
+        debug_assert!(self.state.pending_pass_start_queries.is_empty());
 
         Ok(())
     }
@@ -542,6 +597,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             encoder.endEncoding();
         }
         self.state.pending_timer_queries.clear();
+        self.state.last_pass_end = None;
+        self.state.pending_pass_start_queries.clear();
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -558,6 +615,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if !self.state.pending_timer_queries.is_empty() {
             self.leave_blit();
             self.enter_blit();
+        }
+        if !self.state.pending_pass_start_queries.is_empty() {
+            self.leave_blit();
+            let encoder = self.enter_blit();
+            if let Some(pass_ends) = self.shared.pass_ends.get() {
+                encoder.fillBuffer_range_value(&pass_ends.dummy, NSRange::new(0, 4), 0);
+            }
         }
 
         self.leave_blit();
@@ -576,7 +640,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     where
         I: Iterator<Item = super::CommandBuffer>,
     {
-        //do nothing
+        self.state.last_pass_end = None;
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, _barriers: T)
@@ -842,14 +906,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
             // If this happens with render/compute open, this is an invalid usage!
             debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
 
-            // But otherwise it means we'll put defer this to the next created encoder.
-            self.state.pending_timer_queries.push((set.clone(), index));
-
             // Ensure we didn't already have a blit open.
             self.leave_blit();
+
+            match (self.shared.pass_ends.get(), self.state.last_pass_end) {
+                // The end of the pass encoded before, which the GPU reaches
+                // once that pass's work is done.
+                (Some(_), Some(pass_end)) => {
+                    set.pass_end_queries.lock().insert(index, pass_end);
+                }
+                // No pass before it: the start of the next one.
+                (Some(_), None) => {
+                    set.pass_end_queries.lock().remove(&index);
+                    self.state
+                        .pending_pass_start_queries
+                        .push((set.clone(), index));
+                }
+                // Otherwise defer this to the next created encoder.
+                (None, _) => {
+                    self.state.pending_timer_queries.push((set.clone(), index));
+                }
+            }
         };
     }
 
+    // Resets are encoded after the passes they precede (a render pass's go in
+    // the encoder wgpu-core inserts before it), so they leave
+    // `pass_end_queries` alone: each write of a query maps it again.
     unsafe fn reset_queries(&mut self, _set: &super::QuerySet, _range: Range<u32>) {}
 
     unsafe fn copy_query_results(
@@ -860,7 +943,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         _: wgt::BufferSize, // Metal doesn't support queries that are bigger than a single element are not supported
     ) {
-        let encoder = self.enter_blit();
+        let shared = Arc::clone(&self.shared);
+        // Queries no pass came before are closed by a blit of their own: the
+        // blit resolving them must come after its end.
+        if matches!(set.ty, wgt::QueryType::Timestamp)
+            && !self.state.pending_pass_start_queries.is_empty()
+        {
+            self.leave_blit();
+            let encoder = self.enter_blit();
+            if let Some(pass_ends) = shared.pass_ends.get() {
+                encoder.fillBuffer_range_value(&pass_ends.dummy, NSRange::new(0, 4), 0);
+            }
+            self.leave_blit();
+        }
+        let mut encoder = self.enter_blit();
         match set.ty {
             wgt::QueryType::Occlusion => {
                 let size = (range.end - range.start) as u64 * crate::QUERY_SIZE;
@@ -883,6 +979,37 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         offset as usize,
                     )
                 };
+                let pass_end_queries = set.pass_end_queries.lock();
+                let mut remapped = pass_end_queries
+                    .iter()
+                    .filter(|(index, _)| range.contains(index))
+                    .peekable();
+                if let (Some(pass_ends), Some(_)) = (shared.pass_ends.get(), remapped.peek()) {
+                    unsafe {
+                        encoder.resolveCounters_inRange_destinationBuffer_destinationOffset(
+                            &pass_ends.samples,
+                            NSRange::new(0, super::PASS_END_SAMPLES as usize),
+                            &pass_ends.resolved,
+                            0,
+                        )
+                    };
+                    // Commands of one blit encoder are not ordered: the
+                    // copies go in the next one.
+                    self.leave_blit();
+                    encoder = self.enter_blit();
+                    for (&index, &pass_end) in remapped {
+                        unsafe {
+                            encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                                &pass_ends.resolved,
+                                pass_end as usize * crate::QUERY_SIZE as usize,
+                                &buffer.raw,
+                                offset as usize
+                                    + (index - range.start) as usize * crate::QUERY_SIZE as usize,
+                                crate::QUERY_SIZE as usize,
+                            )
+                        };
+                    }
+                }
             }
             wgt::QueryType::PipelineStatistics(_) => todo!(),
         }
@@ -900,6 +1027,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         assert!(self.state.blit.is_none());
         assert!(self.state.compute.is_none());
         assert!(self.state.render.is_none());
+
+        let pass_samples = self.next_pass_samples(
+            desc.timestamp_writes
+                .as_ref()
+                .is_some_and(|writes| writes.beginning_of_pass_write_index.is_some()),
+        );
 
         autoreleasepool(|_| {
             let descriptor = MTLRenderPassDescriptor::new();
@@ -1012,7 +1145,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 unsafe { sba_descriptor.setEndOfFragmentSampleIndex(MTLCounterDontSample) };
             }
 
-            if let Some(ref timestamp_writes) = desc.timestamp_writes {
+            if let (Some(timestamp_writes), Some((start, end))) =
+                (desc.timestamp_writes.as_ref(), pass_samples)
+            {
+                // A pass samples counters on one attachment only: its own
+                // queries take its ring samples too.
+                let mut pass_end_queries = timestamp_writes.query_set.pass_end_queries.lock();
+                if let (Some(index), Some(start)) =
+                    (timestamp_writes.beginning_of_pass_write_index, start)
+                {
+                    pass_end_queries.insert(index, start);
+                }
+                if let Some(index) = timestamp_writes.end_of_pass_write_index {
+                    pass_end_queries.insert(index, end);
+                }
+            } else if let Some(ref timestamp_writes) = desc.timestamp_writes {
                 let sba_descriptor = next_sba_descriptor();
                 sba_descriptor.setSampleBuffer(Some(
                     timestamp_writes
@@ -1036,6 +1183,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
                             .map_or(MTLCounterDontSample, |i| i as _),
                     )
                 };
+            }
+
+            if let (Some(pass_ends), Some((start, end))) =
+                (self.shared.pass_ends.get(), pass_samples)
+            {
+                let sba_descriptor = next_sba_descriptor();
+                sba_descriptor.setSampleBuffer(Some(&pass_ends.samples));
+                unsafe {
+                    sba_descriptor
+                        .setStartOfVertexSampleIndex(start.map_or(MTLCounterDontSample, |i| i as _))
+                };
+                unsafe { sba_descriptor.setEndOfFragmentSampleIndex(end as _) };
             }
 
             if let Some(occlusion_query_set) = desc.occlusion_query_set {
@@ -1689,6 +1848,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.compute.is_none());
         debug_assert!(self.state.render.is_none());
 
+        let pass_samples = self.next_pass_samples(
+            desc.timestamp_writes
+                .as_ref()
+                .is_some_and(|writes| writes.beginning_of_pass_write_index.is_some()),
+        );
         let raw = self.raw_cmd_buf.as_ref().unwrap();
 
         autoreleasepool(|_| {
@@ -1718,7 +1882,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     unsafe { sba_descriptor.setEndOfEncoderSampleIndex(MTLCounterDontSample) };
                 }
 
-                if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
+                if let (Some(timestamp_writes), Some((start, end))) =
+                    (desc.timestamp_writes.as_ref(), pass_samples)
+                {
+                    // A pass samples counters on one attachment only: its own
+                    // queries take its ring samples too.
+                    let mut pass_end_queries = timestamp_writes.query_set.pass_end_queries.lock();
+                    if let (Some(index), Some(start)) =
+                        (timestamp_writes.beginning_of_pass_write_index, start)
+                    {
+                        pass_end_queries.insert(index, start);
+                    }
+                    if let Some(index) = timestamp_writes.end_of_pass_write_index {
+                        pass_end_queries.insert(index, end);
+                    }
+                } else if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
                     let sba_descriptor = next_sba_descriptor();
                     sba_descriptor.setSampleBuffer(Some(
                         timestamp_writes
@@ -1742,6 +1920,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
                                 .map_or(MTLCounterDontSample, |i| i as _),
                         )
                     };
+                }
+
+                if let (Some(pass_ends), Some((start, end))) =
+                    (self.shared.pass_ends.get(), pass_samples)
+                {
+                    let sba_descriptor = next_sba_descriptor();
+                    sba_descriptor.setSampleBuffer(Some(&pass_ends.samples));
+                    unsafe {
+                        sba_descriptor.setStartOfEncoderSampleIndex(
+                            start.map_or(MTLCounterDontSample, |i| i as _),
+                        )
+                    };
+                    unsafe { sba_descriptor.setEndOfEncoderSampleIndex(end as _) };
                 }
 
                 raw.computeCommandEncoderWithDescriptor(&descriptor)

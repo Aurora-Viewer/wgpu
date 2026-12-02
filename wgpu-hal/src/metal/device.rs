@@ -11,8 +11,8 @@ use objc2_foundation::{ns_string, NSError, NSRange, NSString, NSUInteger};
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureInstanceOptions, MTLBuffer,
     MTLCaptureManager, MTLCaptureScope, MTLCompileOptions, MTLComputePipelineDescriptor,
-    MTLComputePipelineState, MTLCounterSampleBufferDescriptor, MTLCounterSet, MTLDepthClipMode,
-    MTLDepthStencilDescriptor, MTLDevice, MTLFunction,
+    MTLComputePipelineState, MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor,
+    MTLCounterSet, MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDevice, MTLFunction,
     MTLIndirectAccelerationStructureInstanceDescriptor, MTLLanguageVersion, MTLLibrary,
     MTLMeshRenderPipelineDescriptor, MTLMutability, MTLPackedFloat3, MTLPackedFloat4x3,
     MTLPipelineBufferDescriptorArray, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass,
@@ -1935,6 +1935,7 @@ impl crate::Device for super::Device {
                         raw_buffer,
                         counter_sample_buffer: None,
                         ty: desc.ty,
+                        pass_end_queries: Default::default(),
                     })
                 }
                 wgt::QueryType::Timestamp => {
@@ -1944,34 +1945,35 @@ impl crate::Device for super::Device {
                         .newBufferWithLength_options(size as usize, MTLResourceOptions::empty())
                         .unwrap();
 
-                    let csb_desc = MTLCounterSampleBufferDescriptor::new();
-                    csb_desc.setStorageMode(MTLStorageMode::Shared);
-                    unsafe { csb_desc.setSampleCount(desc.count as _) };
-                    if let Some(label) = desc.label {
-                        csb_desc.setLabel(&NSString::from_str(label));
-                    }
-
-                    let counter_sets = device.counterSets().unwrap();
-                    let timestamp_counter = match counter_sets
-                        .iter()
-                        .find(|cs| &*cs.name() == ns_string!("timestamp"))
-                    {
-                        Some(counter) => counter,
-                        None => {
-                            log::error!("Failed to obtain timestamp counter set.");
-                            return Err(crate::DeviceError::Unexpected);
-                        }
-                    };
-                    csb_desc.setCounterSet(Some(&timestamp_counter));
-
                     let counter_sample_buffer =
-                        match device.newCounterSampleBufferWithDescriptor_error(&csb_desc) {
-                            Ok(buffer) => buffer,
-                            Err(err) => {
-                                log::error!("Failed to create counter sample buffer: {err:?}");
-                                return Err(crate::DeviceError::Unexpected);
-                            }
-                        };
+                        timestamp_sample_buffer(device, desc.count, desc.label)?;
+
+                    let support = self.shared.private_caps.timestamp_query_support;
+                    if support.contains(super::TimestampQuerySupport::STAGE_BOUNDARIES)
+                        && !support.contains(super::TimestampQuerySupport::ON_BLIT_ENCODER)
+                        && self.shared.pass_ends.get().is_none()
+                    {
+                        let samples = timestamp_sample_buffer(
+                            device,
+                            super::PASS_END_SAMPLES,
+                            Some("(wgpu internal) pass ends"),
+                        )?;
+                        let resolved = device
+                            .newBufferWithLength_options(
+                                super::PASS_END_SAMPLES as usize * crate::QUERY_SIZE as usize,
+                                MTLResourceOptions::StorageModePrivate,
+                            )
+                            .unwrap();
+                        let dummy = device
+                            .newBufferWithLength_options(4, MTLResourceOptions::StorageModePrivate)
+                            .unwrap();
+                        let _ = self.shared.pass_ends.set(super::PassEnds {
+                            samples,
+                            resolved,
+                            dummy,
+                            next: Default::default(),
+                        });
+                    }
 
                     self.counters.query_sets.add(1);
 
@@ -1979,6 +1981,7 @@ impl crate::Device for super::Device {
                         raw_buffer: destination_buffer,
                         counter_sample_buffer: Some(counter_sample_buffer),
                         ty: desc.ty,
+                        pass_end_queries: Default::default(),
                     })
                 }
                 _ => {
@@ -2172,4 +2175,37 @@ impl crate::Device for super::Device {
 
         Ok(())
     }
+}
+
+fn timestamp_sample_buffer(
+    device: &ProtocolObject<dyn MTLDevice>,
+    count: u32,
+    label: crate::Label,
+) -> Result<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>, crate::DeviceError> {
+    let csb_desc = MTLCounterSampleBufferDescriptor::new();
+    csb_desc.setStorageMode(MTLStorageMode::Shared);
+    unsafe { csb_desc.setSampleCount(count as _) };
+    if let Some(label) = label {
+        csb_desc.setLabel(&NSString::from_str(label));
+    }
+
+    let counter_sets = device.counterSets().unwrap();
+    let timestamp_counter = match counter_sets
+        .iter()
+        .find(|cs| &*cs.name() == ns_string!("timestamp"))
+    {
+        Some(counter) => counter,
+        None => {
+            log::error!("Failed to obtain timestamp counter set.");
+            return Err(crate::DeviceError::Unexpected);
+        }
+    };
+    csb_desc.setCounterSet(Some(&timestamp_counter));
+
+    device
+        .newCounterSampleBufferWithDescriptor_error(&csb_desc)
+        .map_err(|err| {
+            log::error!("Failed to create counter sample buffer: {err:?}");
+            crate::DeviceError::Unexpected
+        })
 }

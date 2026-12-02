@@ -400,6 +400,35 @@ struct AdapterShared {
     private_texture_format_caps: PrivateTextureFormatCapabilities,
     settings: Settings,
     presentation_timer: time::PresentationTimer,
+    pass_ends: OnceLock<PassEnds>,
+}
+
+/// Timestamps of the end of every pass, on devices that can only sample
+/// counters at stage boundaries.
+///
+/// Such devices cannot sample between passes, so a timestamp written outside
+/// of a pass takes the end of the pass encoded before it, which this ring
+/// records for every render, compute and blit encoder.
+#[derive(Debug)]
+struct PassEnds {
+    samples: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,
+    /// The whole ring resolved, from which the remapped queries are copied.
+    resolved: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Written by the blit that closes a command buffer whose last queries
+    /// no pass follows: Metal samples nothing on an empty blit encoder.
+    dummy: Retained<ProtocolObject<dyn MTLBuffer>>,
+    next: atomic::AtomicU32,
+}
+
+const PASS_END_SAMPLES: u32 = 4096;
+
+unsafe impl Send for PassEnds {}
+unsafe impl Sync for PassEnds {}
+
+impl PassEnds {
+    fn next_index(&self) -> u32 {
+        self.next.fetch_add(1, atomic::Ordering::Relaxed) % PASS_END_SAMPLES
+    }
 }
 
 #[cfg(send_sync)]
@@ -422,6 +451,7 @@ impl AdapterShared {
             device,
             settings: Settings::default(),
             presentation_timer: time::PresentationTimer::new(),
+            pass_ends: OnceLock::new(),
         }
     }
 
@@ -1243,6 +1273,9 @@ pub struct QuerySet {
     //Metal has a custom buffer for counters.
     counter_sample_buffer: Option<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>>,
     ty: wgt::QueryType,
+    /// Queries written outside of a pass, mapped to the [`PassEnds`] sample
+    /// of the pass encoded before them.
+    pass_end_queries: Arc<Mutex<FastHashMap<u32, u32>>>,
 }
 
 impl crate::DynQuerySet for QuerySet {}
@@ -1346,6 +1379,15 @@ struct CommandState {
 
     /// Timer query that should be executed when the next pass starts.
     pending_timer_queries: Vec<(QuerySet, u32)>,
+
+    /// The [`PassEnds`] sample of the last render or compute pass begun since
+    /// the encoder was reset: wgpu-core records each pass in a command buffer
+    /// of its own.
+    last_pass_end: Option<u32>,
+
+    /// Queries written before any pass, which take the start of the next
+    /// pass, or the end of the blit that closes their command buffer.
+    pending_pass_start_queries: Vec<(QuerySet, u32)>,
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must
