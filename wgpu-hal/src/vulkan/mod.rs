@@ -233,6 +233,37 @@ impl Surface {
         )
     }
 
+    /// Makes this surface's swapchains, and acquires, presents and destroys
+    /// their images, through the device functions `instance` loads instead of
+    /// those of the instance the surface was made from.
+    ///
+    /// For a loader that wraps the instance the surface was made from, such as
+    /// a layer-like interposer that hooks every swapchain: `instance` loaded
+    /// for the same `VkInstance` through the system loader keeps this
+    /// surface's swapchains out of it. Returns `false`, doing nothing, for a
+    /// DXGI surface.
+    ///
+    /// # Safety
+    ///
+    /// - `instance` must be loaded for the `VkInstance` this surface was made
+    ///   from, and its device functions must accept the handles of the devices
+    ///   this surface is configured with.
+    /// - Call it before the surface is first configured: a swapchain made
+    ///   before keeps the functions it was made with.
+    pub unsafe fn set_swapchain_instance(&self, instance: ash::Instance) -> bool {
+        match self
+            .inner
+            .as_any()
+            .downcast_ref::<swapchain::NativeSurface>()
+        {
+            Some(native) => {
+                native.set_swapchain_instance(instance);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Get the raw Vulkan swapchain associated with this surface.
     ///
     /// Returns [`None`] if the surface is not configured or if the swapchain

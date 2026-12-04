@@ -19,6 +19,10 @@ pub(crate) struct NativeSurface {
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
     instance: Arc<InstanceShared>,
+    /// The instance whose device functions make, acquire, present and
+    /// destroy this surface's swapchains, when not `instance`'s own
+    /// ([`super::super::Surface::set_swapchain_instance`]).
+    swapchain_instance: Mutex<Option<ash::Instance>>,
     /// Built from the window's `HWND` (Windows only) to answer the display-HDR
     /// query; `None` for non-Win32 surfaces.
     #[cfg(windows)]
@@ -38,6 +42,7 @@ impl NativeSurface {
             raw,
             functor,
             instance: Arc::clone(&instance.shared),
+            swapchain_instance: Mutex::new(None),
             #[cfg(windows)]
             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
         }
@@ -45,6 +50,10 @@ impl NativeSurface {
 
     pub fn as_raw(&self) -> vk::SurfaceKHR {
         self.raw
+    }
+
+    pub fn set_swapchain_instance(&self, instance: ash::Instance) {
+        *self.swapchain_instance.lock() = Some(instance);
     }
 }
 
@@ -186,7 +195,11 @@ impl Surface for NativeSurface {
         provided_old_swapchain: Option<Box<dyn Swapchain>>,
     ) -> Result<Box<dyn Swapchain>, crate::SurfaceError> {
         profiling::scope!("Device::create_swapchain");
-        let functor = khr::swapchain::Device::new(&self.instance.raw, &device.shared.raw);
+        let functor = {
+            let swapchain_instance = self.swapchain_instance.lock();
+            let instance = swapchain_instance.as_ref().unwrap_or(&self.instance.raw);
+            khr::swapchain::Device::new(instance, &device.shared.raw)
+        };
 
         let old_swapchain = provided_old_swapchain
             .as_ref()
