@@ -4,6 +4,7 @@ use crate::{
     command::{
         memory_init::CommandBufferTextureMemoryActions,
         query::{DeferredQuerySetResolve, QuerySetWrites},
+        ray_tracing::FollowedBuilds,
     },
     device::{queue::TempResource, Device},
     init_tracker::BufferInitTrackerAction,
@@ -42,6 +43,8 @@ pub(crate) struct EncodingState<'snatch_guard, 'cmd_enc, E: ?Sized = dyn hal::Dy
     pub(crate) buffer_memory_init_actions: &'cmd_enc mut Vec<BufferInitTrackerAction>,
     pub(crate) texture_memory_actions: &'cmd_enc mut CommandBufferTextureMemoryActions,
     pub(crate) as_actions: &'cmd_enc mut Vec<AsAction>,
+    /// The latest build in `as_actions` of each BLAS that can be updated.
+    pub(crate) as_followed: &'cmd_enc mut FollowedBuilds,
     pub(crate) temp_resources: &'cmd_enc mut Vec<TempResource>,
     pub(crate) indirect_draw_validation_resources:
         &'cmd_enc mut crate::indirect_validation::DrawResources,

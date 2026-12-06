@@ -1145,6 +1145,7 @@ impl CommandEncoder {
         }
 
         let commands = mem::take(&mut cmd_buf_data.commands);
+        let mut as_followed = ray_tracing::followed_builds(&cmd_buf_data.as_actions);
 
         #[cfg(feature = "trace")]
         if device.trace.lock().is_some() {
@@ -1175,6 +1176,7 @@ impl CommandEncoder {
                     buffer_memory_init_actions: &mut cmd_buf_data.buffer_memory_init_actions,
                     texture_memory_actions: &mut cmd_buf_data.texture_memory_actions,
                     as_actions: &mut cmd_buf_data.as_actions,
+                    as_followed: &mut as_followed,
                     temp_resources: &mut cmd_buf_data.temp_resources,
                     indirect_draw_validation_resources: &mut cmd_buf_data
                         .indirect_draw_validation_resources,
@@ -1267,6 +1269,7 @@ impl CommandEncoder {
                     buffer_memory_init_actions: &mut cmd_buf_data.buffer_memory_init_actions,
                     texture_memory_actions: &mut cmd_buf_data.texture_memory_actions,
                     as_actions: &mut cmd_buf_data.as_actions,
+                    as_followed: &mut as_followed,
                     temp_resources: &mut cmd_buf_data.temp_resources,
                     indirect_draw_validation_resources: &mut cmd_buf_data
                         .indirect_draw_validation_resources,

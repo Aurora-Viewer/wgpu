@@ -481,6 +481,7 @@ pub(crate) fn build_acceleration_structures(
         .temp_resources
         .push(TempResource::ScratchBuffer(scratch_buffer));
 
+    follow(state.as_followed, state.as_actions.len(), &build_command);
     state.as_actions.push(AsAction::Build(build_command));
 
     Ok(())
@@ -991,8 +992,12 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                     ));
 
                     let geometry = built.map(BlasBuiltGeometry::Triangles);
-                    let update =
-                        updates_in_place(blas, geometry.as_ref(), state.as_actions, build_command);
+                    let update = updates_in_place(
+                        blas,
+                        geometry.as_ref(),
+                        state.as_actions,
+                        state.as_followed,
+                    );
                     build_command.blas_s_built.push(BlasBuild {
                         blas: blas.clone(),
                         geometry,
@@ -1135,8 +1140,12 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                     ));
 
                     let geometry = built.map(BlasBuiltGeometry::Aabbs);
-                    let update =
-                        updates_in_place(blas, geometry.as_ref(), state.as_actions, build_command);
+                    let update = updates_in_place(
+                        blas,
+                        geometry.as_ref(),
+                        state.as_actions,
+                        state.as_followed,
+                    );
                     build_command.blas_s_built.push(BlasBuild {
                         blas: blas.clone(),
                         geometry,
@@ -1178,29 +1187,59 @@ fn updates_in_place(
     blas: &Arc<Blas>,
     geometry: Option<&BlasBuiltGeometry>,
     earlier: &[AsAction],
-    current: &AsBuild,
+    followed: &FollowedBuilds,
 ) -> bool {
     if geometry.is_none() || !can_update(blas) {
         return false;
     }
-    let earlier = earlier.iter().filter_map(|action| match action {
-        AsAction::Build(build) => Some(build),
-        _ => None,
-    });
-    let mut last = None;
-    for built in earlier
-        .chain(core::iter::once(current))
-        .flat_map(|build| build.blas_s_built.iter())
-        .filter(|built| Arc::ptr_eq(&built.blas, blas))
-    {
-        if built.geometry.is_none() {
-            return false;
-        }
-        last = Some(built);
-    }
-    match last {
-        Some(built) => built.geometry.as_ref() == geometry,
+    match followed.get(&Arc::as_ptr(blas)) {
+        Some(&Some((action, built))) => match earlier.get(action) {
+            Some(AsAction::Build(build)) => build
+                .blas_s_built
+                .get(built)
+                .is_some_and(|built| built.geometry.as_ref() == geometry),
+            _ => false,
+        },
+        Some(None) => false,
         None => blas.built_geometry.read().as_ref() == geometry,
+    }
+}
+
+/// The latest build in an encoder of each BLAS that can be updated: the
+/// index of its command among the encoder's actions and its index among that
+/// command's builds; `None` for a BLAS marked as built from outside wgpu.
+///
+/// Kept beside the actions, so that a build finds the one it follows without
+/// going through them all. The actions hold the BLASes, whose addresses are
+/// the keys.
+pub(crate) type FollowedBuilds = crate::FastHashMap<*const Blas, Option<(usize, usize)>>;
+
+/// The [`FollowedBuilds`] of the actions an encoder holds before its
+/// commands are encoded.
+pub(super) fn followed_builds(actions: &[AsAction]) -> FollowedBuilds {
+    let mut followed = FollowedBuilds::default();
+    for (action, build) in actions.iter().enumerate() {
+        if let AsAction::Build(build) = build {
+            follow(&mut followed, action, build);
+        }
+    }
+    followed
+}
+
+/// Adds to `followed` the builds of `build`, the action of index `action`.
+fn follow(followed: &mut FollowedBuilds, action: usize, build: &AsBuild) {
+    for (index, built) in build.blas_s_built.iter().enumerate() {
+        if !can_update(&built.blas) {
+            continue;
+        }
+        let latest = followed
+            .entry(Arc::as_ptr(&built.blas))
+            .or_insert(Some((action, index)));
+        if built.geometry.is_none() {
+            *latest = None;
+        } else if latest.is_some() {
+            *latest = Some((action, index));
+        }
     }
 }
 
