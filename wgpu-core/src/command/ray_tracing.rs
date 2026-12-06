@@ -9,7 +9,10 @@ use wgt::{math::align_to, BufferUsages, BufferUses, Features};
 
 use crate::{
     command::encoder::EncodingState,
-    ray_tracing::{AsAction, AsBuild, TlasBuild, ValidateAsActionsError},
+    ray_tracing::{
+        AsAction, AsBuild, BlasBuild, BlasBuiltGeometries, BlasBuiltGeometry, TlasBuild,
+        ValidateAsActionsError,
+    },
     resource::InvalidResourceError,
 };
 use crate::{command::EncoderStateError, device::resource::CommandIndices};
@@ -36,6 +39,8 @@ struct BlasStore<'a> {
     blas: Arc<Blas>,
     entries: hal::AccelerationStructureEntries<'a, dyn hal::DynBuffer>,
     scratch_buffer_offset: u64,
+    /// Whether it is updated in place ([`updates_in_place`]).
+    update: bool,
 }
 
 struct UnsafeTlasStore<'a> {
@@ -82,7 +87,13 @@ impl Global {
 
                 for blas in blas_ids {
                     let blas = hub.blas_s.get(*blas).get()?;
-                    build_command.blas_s_built.push(blas);
+                    // (built outside wgpu: its geometry is not known, so
+                    // its next build here is a full one)
+                    build_command.blas_s_built.push(BlasBuild {
+                        blas,
+                        geometry: None,
+                        update: false,
+                    });
                 }
 
                 for tlas in tlas_ids {
@@ -480,6 +491,7 @@ impl CommandBufferMutable {
         &self,
         snatch_guard: &SnatchGuard,
         command_index_guard: &mut RwLockWriteGuard<CommandIndices>,
+        blas_built_geometries: &mut BlasBuiltGeometries,
     ) -> Result<(), ValidateAsActionsError> {
         profiling::scope!("CommandEncoder::[submission]::validate_as_actions");
         for action in &self.as_actions {
@@ -491,7 +503,29 @@ impl CommandBufferMutable {
                     .unwrap();
 
                     command_index_guard.next_acceleration_structure_build_command_index += 1;
-                    for blas in build.blas_s_built.iter() {
+                    for built in build.blas_s_built.iter() {
+                        let blas = &built.blas;
+                        // An update in place was chosen when the command was
+                        // encoded, from the build submitted last by then.
+                        // Another build of the BLAS submitted since (in
+                        // this submission or an earlier one) may have
+                        // changed what there is to update.
+                        if built.update {
+                            let same = match blas_built_geometries.get(&Arc::as_ptr(blas)) {
+                                Some((_, geometry)) => *geometry == built.geometry,
+                                None => *blas.built_geometry.read() == built.geometry,
+                            };
+                            if !same {
+                                return Err(ValidateAsActionsError::UpdatedBlasRebuilt(
+                                    blas.error_ident(),
+                                ));
+                            }
+                        }
+                        // (a BLAS that cannot be updated has none, ever)
+                        if can_update(blas) {
+                            blas_built_geometries
+                                .insert(Arc::as_ptr(blas), (blas.clone(), built.geometry.clone()));
+                        }
                         let mut state_lock = blas.compacted_state.lock();
                         *state_lock = match *state_lock {
                             BlasCompactState::Compacted => {
@@ -609,12 +643,12 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
         let blas = &entry.blas;
         state.tracker.blas_s.insert_single(blas.clone());
 
-        build_command.blas_s_built.push(blas.clone());
-
         match &entry.geometries {
             ArcBlasGeometries::TriangleGeometries(triangle_geometries) => {
                 let mut triangle_entries =
                     Vec::<hal::AccelerationStructureTriangles<dyn hal::DynBuffer>>::new();
+                // (kept only for a BLAS that can be updated)
+                let mut built = can_update(blas).then(Vec::new);
 
                 for (i, mesh) in triangle_geometries.iter().enumerate() {
                     let size_desc = match &blas.sizes {
@@ -918,6 +952,10 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         None
                     };
 
+                    if let Some(built) = built.as_mut() {
+                        built.push((mesh.size.clone(), transform_buffer.is_some()));
+                    }
+
                     let triangles = hal::AccelerationStructureTriangles {
                         vertex_buffer: Some(vertex_buffer),
                         vertex_format: mesh.size.vertex_format,
@@ -946,20 +984,31 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 {
                     let scratch_buffer_offset = *scratch_buffer_blas_size;
                     *scratch_buffer_blas_size = scratch_buffer_blas_size.saturating_add(align_to(
-                        blas.size_info.build_scratch_size.max(blas.size_info.update_scratch_size),
+                        blas.size_info
+                            .build_scratch_size
+                            .max(blas.size_info.update_scratch_size),
                         u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
                     ));
 
+                    let geometry = built.map(BlasBuiltGeometry::Triangles);
+                    let update = updates_in_place(blas, geometry.as_ref());
+                    build_command.blas_s_built.push(BlasBuild {
+                        blas: blas.clone(),
+                        geometry,
+                        update,
+                    });
                     blas_storage.push(BlasStore {
                         blas: blas.clone(),
                         entries: hal::AccelerationStructureEntries::Triangles(triangle_entries),
                         scratch_buffer_offset,
+                        update,
                     });
                 }
             }
             ArcBlasGeometries::AabbGeometries(aabb_geometries) => {
                 let mut aabb_entries =
                     Vec::<hal::AccelerationStructureAABBs<dyn hal::DynBuffer>>::new();
+                let mut built = can_update(blas).then(Vec::new);
 
                 for (i, aabb) in aabb_geometries.iter().enumerate() {
                     let size_desc = match &blas.sizes {
@@ -1063,6 +1112,9 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         aabb_raw
                     };
 
+                    if let Some(built) = built.as_mut() {
+                        built.push(aabb.size.clone());
+                    }
                     aabb_entries.push(hal::AccelerationStructureAABBs {
                         buffer: Some(aabb_raw),
                         offset: aabb.primitive_offset,
@@ -1075,20 +1127,56 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 {
                     let scratch_buffer_offset = *scratch_buffer_blas_size;
                     *scratch_buffer_blas_size = scratch_buffer_blas_size.saturating_add(align_to(
-                        blas.size_info.build_scratch_size.max(blas.size_info.update_scratch_size),
+                        blas.size_info
+                            .build_scratch_size
+                            .max(blas.size_info.update_scratch_size),
                         u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
                     ));
 
+                    let geometry = built.map(BlasBuiltGeometry::Aabbs);
+                    let update = updates_in_place(blas, geometry.as_ref());
+                    build_command.blas_s_built.push(BlasBuild {
+                        blas: blas.clone(),
+                        geometry,
+                        update,
+                    });
                     blas_storage.push(BlasStore {
                         blas: blas.clone(),
                         entries: hal::AccelerationStructureEntries::AABBs(aabb_entries),
                         scratch_buffer_offset,
+                        update,
                     });
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Whether a build of `blas` from `geometry` is an update in place: the BLAS
+/// was created with `PreferUpdate` and `ALLOW_UPDATE`, and the last build of
+/// it that reached the queue had this very geometry. The source of the update
+/// is then the structure itself. Its first build, a build from another
+/// geometry (within the sizes of the creation, which is all the checks of
+/// [`iter_blas`] hold it to) and every other BLAS get a full build.
+///
+/// Two things an update needs are the caller's to keep, as nothing here can
+/// see them: the values of the indices, and which triangles are inactive
+/// (a NaN position), both those of the build it updates.
+///
+/// The submission checks the choice again
+/// ([`CommandBufferMutable::validate_acceleration_structure_actions`]):
+/// commands reach the queue in another order than they were encoded in.
+fn updates_in_place(blas: &Blas, geometry: Option<&BlasBuiltGeometry>) -> bool {
+    geometry.is_some() && can_update(blas) && blas.built_geometry.read().as_ref() == geometry
+}
+
+/// Whether `blas` was created to be updated in place.
+fn can_update(blas: &Blas) -> bool {
+    blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate
+        && blas
+            .flags
+            .contains(wgpu_types::AccelerationStructureFlags::ALLOW_UPDATE)
 }
 
 fn map_blas<'a>(
@@ -1111,19 +1199,10 @@ fn map_blas<'a>(
         blas,
         entries,
         scratch_buffer_offset,
+        update,
     } = storage;
+    let update = *update;
     let raw = blas.try_raw(snatch_guard)?;
-    // A BLAS created with `PreferUpdate` and `ALLOW_UPDATE`, which a submitted
-    // command has already built, is updated in place: the source is the
-    // structure itself. Its first build, and every other BLAS, is a full
-    // build as before. An update needs the geometries of the build it
-    // updates (their count and their vertex counts): the caller keeps them,
-    // the checks above only hold them within the sizes of the creation.
-    let update = blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate
-        && blas
-            .flags
-            .contains(wgpu_types::AccelerationStructureFlags::ALLOW_UPDATE)
-        && blas.built_index.read().is_some();
 
     let state_lock = blas.compacted_state.lock();
     if let BlasCompactState::Compacted = *state_lock {

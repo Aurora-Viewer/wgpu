@@ -271,15 +271,21 @@ pub enum ValidateAsActionsError {
 
     #[error("Blas {0:?} is newer than the containing Tlas {1:?}")]
     BlasNewerThenTlas(ResourceErrorIdent, ResourceErrorIdent),
+
+    #[error(
+        "Blas {0:?} was encoded as an update in place, and another build of it was submitted since"
+    )]
+    UpdatedBlasRebuilt(ResourceErrorIdent),
 }
 
 impl WebGpuError for ValidateAsActionsError {
     fn webgpu_error_type(&self) -> ErrorType {
         match self {
             Self::DestroyedResource(e) => e.webgpu_error_type(),
-            Self::UsedUnbuiltTlas(..) | Self::UsedUnbuiltBlas(..) | Self::BlasNewerThenTlas(..) => {
-                ErrorType::Validation
-            }
+            Self::UsedUnbuiltTlas(..)
+            | Self::UsedUnbuiltBlas(..)
+            | Self::BlasNewerThenTlas(..)
+            | Self::UpdatedBlasRebuilt(..) => ErrorType::Validation,
         }
     }
 }
@@ -343,9 +349,37 @@ pub(crate) struct TlasBuild {
     pub dependencies: Vec<Arc<Blas>>,
 }
 
+/// What an update in place of a BLAS has to keep from the build it updates:
+/// the kind and the number of its geometries and, for each, its sizes, its
+/// formats and its flags (for triangles, whether it has a transform too).
+/// The backends ask for all of it; Vulkan lists it under
+/// `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlasBuiltGeometry {
+    Triangles(Vec<(wgt::BlasTriangleGeometrySizeDescriptor, bool)>),
+    Aabbs(Vec<wgt::BlasAABBGeometrySizeDescriptor>),
+}
+
+/// One BLAS of a build command.
+#[derive(Debug, Clone)]
+pub(crate) struct BlasBuild {
+    pub blas: Arc<Blas>,
+    /// The geometry it is built from; `None` where it is not known (a
+    /// build made outside wgpu and only marked).
+    pub geometry: Option<BlasBuiltGeometry>,
+    /// Whether the command was encoded as an update in place.
+    pub update: bool,
+}
+
+/// The geometry each BLAS built in a submission ends with, kept apart from
+/// the BLASes until the submission has gone to the queue. Keyed by the
+/// address of the BLAS, which the entry keeps alive.
+pub(crate) type BlasBuiltGeometries =
+    crate::FastHashMap<*const Blas, (Arc<Blas>, Option<BlasBuiltGeometry>)>;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AsBuild {
-    pub blas_s_built: Vec<Arc<Blas>>,
+    pub blas_s_built: Vec<BlasBuild>,
     pub tlas_s_built: Vec<TlasBuild>,
 }
 

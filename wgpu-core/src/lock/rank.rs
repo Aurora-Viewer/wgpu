@@ -122,6 +122,7 @@ define_lock_ranks! {
         QUEUE_PENDING_WRITES,
         TEXTURE_INITIALIZATION_STATUS,
         QUEUE_LIFE_TRACKER,
+        BLAS_BUILT_GEOMETRY,
         BLAS_COMPACTION_STATE,
         BUFFER_BIND_GROUPS,
         BUFFER_INITIALIZATION_STATUS,
@@ -143,6 +144,7 @@ define_lock_ranks! {
         QUEUE_LIFE_TRACKER,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         DEVICE_DEFERRED_DESTROY,
+        BLAS_BUILT_GEOMETRY,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank QUEUE_PENDING_WRITES "Queue::pending_writes" followed by {
@@ -151,6 +153,7 @@ define_lock_ranks! {
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BUFFER_INITIALIZATION_STATUS,
         TEXTURE_INITIALIZATION_STATUS,
+        BLAS_BUILT_GEOMETRY,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by {
@@ -196,6 +199,7 @@ define_lock_ranks! {
     }
 
     // Leaf ranks reachable from the graph above, alphabetical.
+    rank BLAS_BUILT_GEOMETRY "Blas::built_geometry" followed by { }
     rank BLAS_COMPACTION_STATE "Blas::compaction_state" followed by { }
     rank BUFFER_BIND_GROUPS "Buffer::bind_groups" followed by { }
     rank BUFFER_INITIALIZATION_STATUS "Buffer::initialization_status" followed by { }

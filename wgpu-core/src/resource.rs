@@ -2541,6 +2541,11 @@ pub struct Blas {
     pub(crate) flags: wgt::AccelerationStructureFlags,
     pub(crate) update_mode: wgt::AccelerationStructureUpdateMode,
     pub(crate) built_index: RwLock<Option<NonZeroU64>>,
+    /// The geometry of the last build of this BLAS that reached the queue,
+    /// which an update in place has to keep. Written once the submission
+    /// holding the build has gone to the queue, unlike `built_index`:
+    /// `None` until then, and after a build whose geometry is not known.
+    pub(crate) built_geometry: RwLock<Option<crate::ray_tracing::BlasBuiltGeometry>>,
     pub(crate) handle: u64,
     /// The `label` from the descriptor used to create the resource.
     pub(crate) label: String,

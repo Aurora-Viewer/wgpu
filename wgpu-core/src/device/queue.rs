@@ -609,6 +609,10 @@ pub(crate) struct PendingSubmission<'a> {
     // passed to the HAL `submit` call. Deduplicated using a hashmap to avoid vulkan
     // deadlocking from the same surface texture being submitted multiple times.
     surface_textures: FastHashMap<*const Texture, Arc<Texture>>,
+    // The geometry each BLAS built by the command buffers ends with, written to
+    // the BLASes once the submission has gone to the queue: an update in place
+    // needs a build that did.
+    blas_built_geometries: crate::ray_tracing::BlasBuiltGeometries,
     pub index: SubmissionIndex,
 }
 
@@ -1404,6 +1408,7 @@ impl Queue {
                                     &mut submission.surface_textures,
                                     &mut used_surface_textures,
                                     &mut submission.command_index_guard,
+                                    &mut submission.blas_built_geometries,
                                 );
                                 if let Err(err) = res {
                                     #[cfg(feature = "trace")]
@@ -1611,6 +1616,7 @@ impl Queue {
             command_index_guard,
             executions: Vec::new(),
             surface_textures: FastHashMap::default(),
+            blas_built_geometries: FastHashMap::default(),
             index,
         };
 
@@ -1643,6 +1649,7 @@ impl Queue {
             command_index_guard,
             mut executions,
             mut surface_textures,
+            blas_built_geometries,
             index: submit_index,
         } = prepared;
 
@@ -1717,6 +1724,13 @@ impl Queue {
                 )
             }
             .map_err(|e| self.device.handle_hal_error(e))?;
+
+            // The builds are on the queue: from here on a BLAS may be updated in
+            // place from the geometry of its last one. Done under the command
+            // index guard, which the next submission validates under.
+            for (blas, geometry) in blas_built_geometries.into_values() {
+                *blas.built_geometry.write() = geometry;
+            }
 
             // Submissions must have strictly increasing indices, so we must hold the
             // command index guard until we have submitted, to prevent another submission
@@ -1829,6 +1843,8 @@ impl Queue {
             update_mode: blas.update_mode,
             // Bypass the submit checks which update this because we don't submit this normally.
             built_index: RwLock::new(rank::BLAS_BUILT_INDEX, Some(built_index)),
+            // (a compacted BLAS is never built again)
+            built_geometry: RwLock::new(rank::BLAS_BUILT_GEOMETRY, None),
             handle,
             label: new_label,
             tracking_data: TrackingData::new(blas.device.tracker_indices.blas_s.clone()),
@@ -2058,6 +2074,7 @@ fn validate_command_buffer(
     surface_textures: &mut FastHashMap<*const Texture, Arc<Texture>>,
     used_surface_textures: &mut track::TextureUsageScope,
     command_index_guard: &mut RwLockWriteGuard<CommandIndices>,
+    blas_built_geometries: &mut crate::ray_tracing::BlasBuiltGeometries,
 ) -> Result<(), QueueSubmitError> {
     command_buffer.same_device_as(queue)?;
 
@@ -2113,9 +2130,11 @@ fn validate_command_buffer(
             }
         }
 
-        if let Err(e) =
-            cmd_buf_data.validate_acceleration_structure_actions(snatch_guard, command_index_guard)
-        {
+        if let Err(e) = cmd_buf_data.validate_acceleration_structure_actions(
+            snatch_guard,
+            command_index_guard,
+            blas_built_geometries,
+        ) {
             return Err(e.into());
         }
     }
