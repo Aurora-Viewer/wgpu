@@ -946,7 +946,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 {
                     let scratch_buffer_offset = *scratch_buffer_blas_size;
                     *scratch_buffer_blas_size = scratch_buffer_blas_size.saturating_add(align_to(
-                        blas.size_info.build_scratch_size,
+                        blas.size_info.build_scratch_size.max(blas.size_info.update_scratch_size),
                         u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
                     ));
 
@@ -1075,7 +1075,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 {
                     let scratch_buffer_offset = *scratch_buffer_blas_size;
                     *scratch_buffer_blas_size = scratch_buffer_blas_size.saturating_add(align_to(
-                        blas.size_info.build_scratch_size,
+                        blas.size_info.build_scratch_size.max(blas.size_info.update_scratch_size),
                         u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
                     ));
 
@@ -1112,10 +1112,18 @@ fn map_blas<'a>(
         entries,
         scratch_buffer_offset,
     } = storage;
-    if blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate {
-        log::debug!("only rebuild implemented")
-    }
     let raw = blas.try_raw(snatch_guard)?;
+    // A BLAS created with `PreferUpdate` and `ALLOW_UPDATE`, which a submitted
+    // command has already built, is updated in place: the source is the
+    // structure itself. Its first build, and every other BLAS, is a full
+    // build as before. An update needs the geometries of the build it
+    // updates (their count and their vertex counts): the caller keeps them,
+    // the checks above only hold them within the sizes of the creation.
+    let update = blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate
+        && blas
+            .flags
+            .contains(wgpu_types::AccelerationStructureFlags::ALLOW_UPDATE)
+        && blas.built_index.read().is_some();
 
     let state_lock = blas.compacted_state.lock();
     if let BlasCompactState::Compacted = *state_lock {
@@ -1132,9 +1140,13 @@ fn map_blas<'a>(
     }
     Ok(hal::BuildAccelerationStructureDescriptor {
         entries,
-        mode: hal::AccelerationStructureBuildMode::Build,
+        mode: if update {
+            hal::AccelerationStructureBuildMode::Update
+        } else {
+            hal::AccelerationStructureBuildMode::Build
+        },
         flags: blas.flags,
-        source_acceleration_structure: None,
+        source_acceleration_structure: update.then_some(raw),
         destination_acceleration_structure: raw,
         scratch_buffer,
         scratch_buffer_offset: *scratch_buffer_offset,
