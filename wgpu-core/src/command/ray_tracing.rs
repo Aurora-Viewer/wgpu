@@ -991,7 +991,8 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                     ));
 
                     let geometry = built.map(BlasBuiltGeometry::Triangles);
-                    let update = updates_in_place(blas, geometry.as_ref());
+                    let update =
+                        updates_in_place(blas, geometry.as_ref(), state.as_actions, build_command);
                     build_command.blas_s_built.push(BlasBuild {
                         blas: blas.clone(),
                         geometry,
@@ -1134,7 +1135,8 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                     ));
 
                     let geometry = built.map(BlasBuiltGeometry::Aabbs);
-                    let update = updates_in_place(blas, geometry.as_ref());
+                    let update =
+                        updates_in_place(blas, geometry.as_ref(), state.as_actions, build_command);
                     build_command.blas_s_built.push(BlasBuild {
                         blas: blas.clone(),
                         geometry,
@@ -1164,11 +1166,42 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
 /// see them: the values of the indices, and which triangles are inactive
 /// (a NaN position), both those of the build it updates.
 ///
+/// A build of the BLAS earlier in the same encoder is the one this build
+/// follows, submitted or not: its geometry is the one compared, and a build
+/// marked from outside wgpu anywhere in the encoder (its place among the
+/// builds is not kept) means a full build.
+///
 /// The submission checks the choice again
 /// ([`CommandBufferMutable::validate_acceleration_structure_actions`]):
 /// commands reach the queue in another order than they were encoded in.
-fn updates_in_place(blas: &Blas, geometry: Option<&BlasBuiltGeometry>) -> bool {
-    geometry.is_some() && can_update(blas) && blas.built_geometry.read().as_ref() == geometry
+fn updates_in_place(
+    blas: &Arc<Blas>,
+    geometry: Option<&BlasBuiltGeometry>,
+    earlier: &[AsAction],
+    current: &AsBuild,
+) -> bool {
+    if geometry.is_none() || !can_update(blas) {
+        return false;
+    }
+    let earlier = earlier.iter().filter_map(|action| match action {
+        AsAction::Build(build) => Some(build),
+        _ => None,
+    });
+    let mut last = None;
+    for built in earlier
+        .chain(core::iter::once(current))
+        .flat_map(|build| build.blas_s_built.iter())
+        .filter(|built| Arc::ptr_eq(&built.blas, blas))
+    {
+        if built.geometry.is_none() {
+            return false;
+        }
+        last = Some(built);
+    }
+    match last {
+        Some(built) => built.geometry.as_ref() == geometry,
+        None => blas.built_geometry.read().as_ref() == geometry,
+    }
 }
 
 /// Whether `blas` was created to be updated in place.

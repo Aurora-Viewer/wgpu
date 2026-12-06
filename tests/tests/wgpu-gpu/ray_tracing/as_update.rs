@@ -16,6 +16,7 @@ pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
         BLAS_UPDATE_CHANGED_GEOMETRY,
         BLAS_UPDATE_AFTER_FAILED_SUBMIT,
         BLAS_UPDATE_OUT_OF_ORDER,
+        BLAS_UPDATE_SAME_ENCODER,
     ]);
 }
 
@@ -24,6 +25,11 @@ fn parameters() -> TestParameters {
         .test_features_limits()
         .limits(acceleration_structure_limits())
         .features(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+}
+
+/// Waits for the GPU: a fault of the last submission is the test's.
+fn wait(ctx: &TestingContext) {
+    ctx.device.poll(PollType::wait_indefinitely()).unwrap();
 }
 
 /// A BLAS made to be updated, with room for two triangles.
@@ -122,6 +128,7 @@ fn blas_update_in_place(ctx: TestingContext) {
     for _ in 0..3 {
         ctx.queue.submit([updated.encode(&ctx, &updated.two)]);
     }
+    wait(&ctx);
 }
 
 #[gpu_test]
@@ -139,6 +146,7 @@ fn blas_update_changed_geometry(ctx: TestingContext) {
     ctx.queue.submit([updated.encode(&ctx, &updated.two)]);
     // (and the last one is updated)
     ctx.queue.submit([updated.encode(&ctx, &updated.two)]);
+    wait(&ctx);
 }
 
 #[gpu_test]
@@ -179,11 +187,12 @@ fn blas_update_after_failed_submit(ctx: TestingContext) {
         || {
             ctx.queue.submit([build, failing]);
         },
-        None,
+        Some("is used before it is built"),
     );
     // So this one is its first build, not an update of a structure that was
     // never built.
     ctx.queue.submit([updated.encode(&ctx, &updated.two)]);
+    wait(&ctx);
 }
 
 #[gpu_test]
@@ -206,4 +215,28 @@ fn blas_update_out_of_order(ctx: TestingContext) {
         },
         Some("was encoded as an update in place"),
     );
+    wait(&ctx);
+}
+
+#[gpu_test]
+static BLAS_UPDATE_SAME_ENCODER: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(parameters())
+    .run_sync(blas_update_same_encoder);
+
+fn blas_update_same_encoder(ctx: TestingContext) {
+    let updated = Updated::new(&ctx);
+    ctx.queue.submit([updated.encode(&ctx, &updated.two)]);
+    // Two builds of the BLAS in one encoder: the second follows the first,
+    // not the build submitted last, so it is a full build of two triangles
+    // over one, and the third an update of the second.
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&CommandEncoderDescriptor::default());
+    encoder.build_acceleration_structures([&updated.entry(&updated.one)], []);
+    encoder.build_acceleration_structures([&updated.entry(&updated.two)], []);
+    encoder.build_acceleration_structures([&updated.entry(&updated.two)], []);
+    ctx.queue.submit([encoder.finish()]);
+    // (and the next one updates what that encoder left)
+    ctx.queue.submit([updated.encode(&ctx, &updated.two)]);
+    wait(&ctx);
 }
