@@ -881,3 +881,31 @@ pub fn supported_capabilities() -> crate::valid::Capabilities {
 fn test_error_size() {
     assert_eq!(size_of::<Error>(), 40);
 }
+
+#[cfg(all(test, feature = "wgsl-in"))]
+#[test]
+fn noinline_suffix_keeps_a_function_out_of_line() {
+    let module = crate::front::wgsl::parse_str(
+        "fn doubled(x: f32) -> f32 { return x * 2.0; }
+        fn kept_noinline(x: f32) -> f32 { return doubled(x) + 1.0; }
+        @fragment fn fs_main(@location(0) x: f32) -> @location(0) vec4<f32> {
+            return vec4<f32>(kept_noinline(x));
+        }",
+    )
+    .unwrap();
+    let info = crate::valid::Validator::new(
+        crate::valid::ValidationFlags::all(),
+        crate::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
+    let (text, _) = write_string(
+        &module,
+        &info,
+        &Options::default(),
+        &PipelineOptions::default(),
+    )
+    .unwrap();
+    assert!(text.contains("__attribute__((noinline)) float kept_noinline("));
+    assert!(!text.contains("__attribute__((noinline)) float doubled("));
+}

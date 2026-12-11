@@ -124,6 +124,9 @@ const CLAMPED_LOD_LOAD_PREFIX: &str = "clamped_lod_e";
 /// Prefix for reinterpreted expressions using `as_type<T>(...)`.
 const REINTERPRET_PREFIX: &str = "reinterpreted_";
 
+/// A function whose name ends with this is written `noinline`.
+const NOINLINE_SUFFIX: &str = "_noinline";
+
 /// Wrapper for identifier names for clamped level-of-detail values
 ///
 /// Values of this type implement [`core::fmt::Display`], formatting as
@@ -6966,6 +6969,15 @@ template <typename A>
             }
 
             let fun_name = &self.names[&NameKey::Function(fun_handle)];
+            // Metal's compiler inlines every call; on large shaders it can
+            // fail to compile them, or compile them slower.
+            if fun
+                .name
+                .as_deref()
+                .is_some_and(|name| name.ends_with(NOINLINE_SUFFIX))
+            {
+                write!(self.out, "__attribute__((noinline)) ")?;
+            }
             match fun.result {
                 Some(ref result) => {
                     let ty_name = TypeContext {
